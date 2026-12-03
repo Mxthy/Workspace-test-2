@@ -1,0 +1,18 @@
+{
+  "runId": "vivi_s0_2026-12-03T11-30-30-641Z",
+  "gitCommit": "7f93bc3bd395388de2b4154a19991959227cf8d2",
+  "sha256": {
+    "src/sim/viviContract.ts": "249089e4ee6178d0c9e249c461ebd19ac7c3d3592d33e3eca3f23963f1796530",
+    "src/sim/sensorPipeline.ts": "75ef98412a71ff6e16af848fcbae663837ebb3949dc4525e2811bb18c121f548",
+    "src/physics/coupledRapierBody.ts": "14d94a91fe84808d28bfc22cbb44fe7b1bcd8238f5eb685cb2fbe0bf21235ba9",
+    "src/physics/rapierEnvironment.ts": "81c8148b74462d9b00cca16cda346f6a0273e417be609e4058858e0ae2ed31bd",
+    "src/learning/s0GoalBabblingLearner.ts": "9355c22f8b3c5557dd01e265b12a7b40e4ce2328531bdf69d70583fc11273a9b",
+    "src/learning/recurrentWorldModel.ts": "09d16e4115e8c81bdd85ff9cad7200cb95b5c2309fb5b38cd0d4ffb994bdaa60",
+    "src/learning/intrinsicSelector.ts": "edd9a38c0cd4fbb99d1380ca3afd757a70c8735d4373f15fc6c72e9e943e2853",
+    "src/learning/realSelectorAblation.ts": "c79042e40801cc87b8921575ad800fc21c7c6364aab1353816013e4d42ec7eba",
+    "src/experiments/runS0Cli.ts": "9b2f7221c490aab842c13955a428ddc9363b881a32cdcf69ce8f52725a6f6329",
+    "run_report.json": "b1d668989f28a2d9ea6ae9ea3f92ccee9c3ded0f333e46a6a9cfa05ecdf045df",
+    "s0_policy_checkpoint.json": "7b9e40cf2ff79282573f2a9efe69af0141a01aec9dc9ba1061b20ab10a487d67",
+    "world_model_checkpoint.json": "6c786452eddac02e7b9e58302ef7e7671c89b68d8a0428d142f7265d7d9c7dae"
+  }
+}

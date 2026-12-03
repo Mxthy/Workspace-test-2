@@ -1,0 +1,6 @@
+{
+  "name": "Vivi Embodied XR Testbed",
+  "description": "Real-time XR Blocks + Rapier3D physics worker testbed for closed-loop sensorimotor embodiment and causal world-model validation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
