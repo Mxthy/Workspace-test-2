@@ -2,6 +2,7 @@ import type {
   BrowserRuntimeBundle,
   CounterfactualInterventionTrial,
 } from '../experiments/runBundle.ts';
+import type {DomainRandomizationConfig} from '../physics/environmentInterface.ts';
 import type {EgoStateSnapshot, PolicyMode, Vec3Tuple} from '../sim/viviContract.ts';
 import type {
   WorkerInboundMessage,
@@ -110,6 +111,14 @@ export class PhysicsWorkerBridge {
 
   setDomainMode(ood: boolean): void {
     this.post({type: 'setDomainMode', ood});
+  }
+
+  setCustomDomainConfig(config: Partial<DomainRandomizationConfig>, isOod: boolean): void {
+    this.post({type: 'setCustomDomainConfig', config, isOod});
+  }
+
+  setExperimentalOodMpc(enabled: boolean): void {
+    this.post({type: 'setExperimentalOodMpc', enabled});
   }
 
   setGainScale(gainScale: number): void {

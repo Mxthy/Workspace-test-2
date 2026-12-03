@@ -47,6 +47,42 @@ export interface WorldModelEvaluationMetrics {
   gainVsConstVelPct: number;
   actionAblationDegradationPct: number;
   meanPredictedUncertainty: number;
+  uncertaintyErrorRatio: number;
+  uncertaintyCorrelation: number;
+}
+
+export interface DomainSuitabilityAssessment {
+  domainLabel: string;
+  validated: boolean;
+  status: 'validated_id' | 'failed_ood' | 'unvalidated';
+  reason: string;
+}
+
+export function assessWorldModelDomainSuitability(
+  domainLabel: string,
+  metrics: Pick<
+    WorldModelEvaluationMetrics,
+    | 'gainVsPersistencePct'
+    | 'gainVsConstVelPct'
+    | 'actionAblationDegradationPct'
+    | 'uncertaintyErrorRatio'
+  >,
+): DomainSuitabilityAssessment {
+  const beatsBaselines =
+    metrics.gainVsPersistencePct > 5 && metrics.gainVsConstVelPct > 5;
+  const actionSensitive = metrics.actionAblationDegradationPct > 5;
+  const uncCalibrated =
+    metrics.uncertaintyErrorRatio >= 0.05 && metrics.uncertaintyErrorRatio <= 25;
+  const validated = beatsBaselines && actionSensitive && uncCalibrated;
+  const isOod = domainLabel.toLowerCase().includes('ood');
+  return {
+    domainLabel,
+    validated,
+    status: validated ? 'validated_id' : isOod ? 'failed_ood' : 'unvalidated',
+    reason: validated
+      ? `Validated (+${metrics.gainVsPersistencePct.toFixed(1)}% vs Persistence, action-ablation +${metrics.actionAblationDegradationPct.toFixed(1)}%, uncRatio=${metrics.uncertaintyErrorRatio.toFixed(2)})`
+      : `Failed validation: gainVsPersist=${metrics.gainVsPersistencePct.toFixed(1)}%, gainVsConstVel=${metrics.gainVsConstVelPct.toFixed(1)}%, actionAbl=${metrics.actionAblationDegradationPct.toFixed(1)}%, uncRatio=${metrics.uncertaintyErrorRatio.toFixed(2)}`,
+  };
 }
 
 function sigmoid(x: number): number {
@@ -449,6 +485,8 @@ export class RecurrentWorldModel {
     let constVelSq = 0;
     let ablatedSq = 0;
     let uncSum = 0;
+    const stepMses: number[] = [];
+    const stepUncs: number[] = [];
 
     const zeroAction = new Float32Array(WM_ACTION_DIM);
 
@@ -461,14 +499,17 @@ export class RecurrentWorldModel {
         const ablated = this.forwardStep(tr.sensor39, zeroAction, hAbl);
         h = fwd.hNext;
         hAbl = ablated.hNext;
-        uncSum += Math.exp(fwd.logUncertainty);
+        const stepUnc = Math.exp(fwd.logUncertainty);
+        uncSum += stepUnc;
 
+        let stepModelSq = 0;
         for (let r = 0; r < this.predDim; r++) {
           const target = tr.nextSensor39[r];
           const err = fwd.predNext36[r] - target;
           const pErr = tr.sensor39[r] - target;
           const aErr = ablated.predNext36[r] - target;
 
+          stepModelSq += err * err;
           modelSq += err * err;
           persistSq += pErr * pErr;
           ablatedSq += aErr * aErr;
@@ -486,6 +527,8 @@ export class RecurrentWorldModel {
           const cvErr = cvPred - target;
           constVelSq += cvErr * cvErr;
         }
+        stepMses.push(stepModelSq / this.predDim);
+        stepUncs.push(stepUnc);
         totalSteps++;
       }
     }
@@ -495,6 +538,27 @@ export class RecurrentWorldModel {
     const persistMse = persistSq / denom;
     const constVelMse = constVelSq / denom;
     const ablatedMse = ablatedSq / denom;
+    const meanPredictedUncertainty = uncSum / Math.max(1, totalSteps);
+    const uncertaintyErrorRatio = meanPredictedUncertainty / Math.max(1e-9, modelMse);
+
+    // Pearson correlation between step predicted uncertainty and realized step MSE
+    let uncertaintyCorrelation = 0;
+    if (stepMses.length > 2) {
+      const meanMse = stepMses.reduce((a, b) => a + b, 0) / stepMses.length;
+      const meanUnc = meanPredictedUncertainty;
+      let cov = 0;
+      let varMse = 0;
+      let varUnc = 0;
+      for (let i = 0; i < stepMses.length; i++) {
+        const dm = stepMses[i] - meanMse;
+        const du = stepUncs[i] - meanUnc;
+        cov += dm * du;
+        varMse += dm * dm;
+        varUnc += du * du;
+      }
+      const corrDenom = Math.sqrt(varMse * varUnc);
+      uncertaintyCorrelation = corrDenom > 1e-12 ? cov / corrDenom : 0;
+    }
 
     return {
       episodes: episodes.length,
@@ -512,7 +576,9 @@ export class RecurrentWorldModel {
         constVelMse > 1e-9 ? ((constVelMse - modelMse) / constVelMse) * 100 : 0,
       actionAblationDegradationPct:
         modelMse > 1e-9 ? ((ablatedMse - modelMse) / modelMse) * 100 : 0,
-      meanPredictedUncertainty: uncSum / Math.max(1, totalSteps),
+      meanPredictedUncertainty,
+      uncertaintyErrorRatio,
+      uncertaintyCorrelation,
     };
   }
 

@@ -17,6 +17,18 @@ export interface S0EpisodeSpec {
   horizonSteps: number;
 }
 
+export interface SettlingCriteria {
+  errorThreshold: number;
+  velocityThreshold: number;
+  minDwellSteps: number;
+}
+
+export const DEFAULT_SETTLING_CRITERIA: SettlingCriteria = {
+  errorThreshold: 0.12,
+  velocityThreshold: 0.45,
+  minDwellSteps: 5,
+};
+
 export interface S0EpisodeMetrics {
   seed: number;
   jointIndex: number;
@@ -27,9 +39,18 @@ export interface S0EpisodeMetrics {
   finalNormalizedError: number;
   success: boolean;
   overshootNorm: number;
+  /** Sustained settling step: earliest 1-indexed step from which joint stays in error+vel band to horizon */
   settlingSteps: number;
+  settled: boolean;
+  /** Legacy metric retained strictly for historical comparison (first step inside error band) */
+  firstHitSteps: number;
+  dwellRatioInBand: number;
+  diverged: boolean;
   meanAbsTorqueNorm: number;
+  /** Convergence-aware stability score: rewards low final error, dwell stability, low overshoot, low oscillation */
   stabilityScore: number;
+  /** Legacy kinematic smoothness score without goal convergence term (historical reference only) */
+  legacyStabilityScore: number;
 }
 
 export interface S0JointSummary {
@@ -38,22 +59,31 @@ export interface S0JointSummary {
   episodes: number;
   successCount: number;
   successRate: number;
+  settledRate: number;
   meanErrorNorm: number;
   meanOvershootNorm: number;
   meanSettlingSteps: number;
+  meanFirstHitSteps: number;
+  meanDwellRatioInBand: number;
   meanEffortNorm: number;
   meanStabilityScore: number;
+  meanLegacyStabilityScore: number;
 }
 
 export interface S0EvaluationReport {
   policyName: string;
+  settlingCriteria: SettlingCriteria;
   totalEpisodes: number;
   aggregateSuccessRate: number;
+  aggregateSettledRate: number;
   meanErrorNorm: number;
   meanOvershootNorm: number;
   meanSettlingSteps: number;
+  meanFirstHitSteps: number;
+  meanDwellRatioInBand: number;
   meanEffortNorm: number;
   meanStabilityScore: number;
+  meanLegacyStabilityScore: number;
   minPerJointSuccessRate: number;
   perJoint: S0JointSummary[];
   episodes: S0EpisodeMetrics[];
@@ -74,7 +104,7 @@ export interface CurriculumGateStatus {
   failures: string[];
   stages: {
     S0: 'PASS' | 'FAIL';
-    S1: 'LOCKED_PREREQ_FAILED' | 'READY_NEXT_STAGE_NOT_IMPLEMENTED';
+    S1: 'LOCKED_PREREQ_FAILED' | 'READY_NEXT_STAGE_NOT_IMPLEMENTED' | 'PASS' | 'FAIL';
     S2: 'LOCKED';
     S3: 'LOCKED';
     S4: 'LOCKED';
@@ -854,6 +884,7 @@ export function evaluateS0PolicyOnSpecs(
     | {kind: 'masked_random'; seed: number}
     | {kind: 'recurrent_s0'; policy: RecurrentS0Policy},
   domainConfigOverride?: Partial<DomainRandomizationConfig>,
+  settlingCriteria: SettlingCriteria = DEFAULT_SETTLING_CRITERIA,
 ): S0EvaluationReport {
   const episodes: S0EpisodeMetrics[] = [];
   const randomRng =
@@ -873,15 +904,20 @@ export function evaluateS0PolicyOnSpecs(
     let hState = controller.kind === 'recurrent_s0' ? new Float64Array(controller.policy.hiddenDim) : null;
     let effortSum = 0;
     let maxOvershoot = 0;
-    let settlingSteps = ep.horizonSteps;
+    let firstHitSteps = ep.horizonSteps;
     let velSqSum = 0;
+    let diverged = false;
+    let inBandSteps = 0;
+    let signFlips = 0;
+    let prevVelSign = 0;
+    const errHistory: number[] = [];
+    const velAbsHistory: number[] = [];
 
     const dir = Math.sign(ep.goalRad - ep.startQpos[ep.jointIndex]) || 1;
 
     for (let t = 0; t < ep.horizonSteps; t++) {
       let cmdValues = new Array<number>(DOF_COUNT).fill(0);
       if (controller.kind === 'home_hold') {
-        // Masked hold keeps q_start; active joint receives zero torque (stays idle)
         cmdValues = new Array<number>(DOF_COUNT).fill(0);
       } else if (controller.kind === 'masked_random' && randomRng) {
         cmdValues[ep.jointIndex] = randomRng.uniform(-1, 1);
@@ -905,20 +941,76 @@ export function evaluateS0PolicyOnSpecs(
 
       const qNow = stepRes.snapshot.qpos[ep.jointIndex];
       const vNow = stepRes.snapshot.qvel[ep.jointIndex];
-      const errNow = Math.abs(qNow - ep.goalRad) / span;
-      if (errNow <= 0.12 && settlingSteps === ep.horizonSteps) {
-        settlingSteps = t + 1;
+      if (!Number.isFinite(qNow) || !Number.isFinite(vNow) || Math.abs(vNow) > 25) {
+        diverged = true;
       }
-      const overshoot = Math.max(0, dir * (qNow - ep.goalRad)) / span;
+      const errNow = Number.isFinite(qNow) ? Math.abs(qNow - ep.goalRad) / span : 1.0;
+      const absV = Number.isFinite(vNow) ? Math.abs(vNow) : 25;
+      errHistory.push(errNow);
+      velAbsHistory.push(absV);
+
+      if (errNow <= settlingCriteria.errorThreshold && firstHitSteps === ep.horizonSteps) {
+        firstHitSteps = t + 1;
+      }
+      if (
+        errNow <= settlingCriteria.errorThreshold &&
+        absV <= settlingCriteria.velocityThreshold
+      ) {
+        inBandSteps++;
+      }
+
+      if (t >= Math.floor(ep.horizonSteps / 2) && absV > 0.15) {
+        const s = Math.sign(vNow);
+        if (prevVelSign !== 0 && s !== prevVelSign) signFlips++;
+        prevVelSign = s;
+      }
+
+      const overshoot = Number.isFinite(qNow) ? Math.max(0, dir * (qNow - ep.goalRad)) / span : 0;
       if (overshoot > maxOvershoot) maxOvershoot = overshoot;
       effortSum += Math.abs(stepRes.actionRecord.appliedActionNorm[ep.jointIndex]);
-      velSqSum += vNow * vNow;
+      velSqSum += absV * absV;
+    }
+
+    // Sustained settling: earliest 1-indexed step from which error & velocity stay within band to horizon
+    const minDwell = Math.min(settlingCriteria.minDwellSteps, Math.max(1, errHistory.length));
+    let settlingSteps = ep.horizonSteps;
+    let settled = false;
+    if (!diverged && errHistory.length >= minDwell) {
+      for (let i = 0; i <= errHistory.length - minDwell; i++) {
+        let allInBand = true;
+        for (let k = i; k < errHistory.length; k++) {
+          if (
+            errHistory[k] > settlingCriteria.errorThreshold ||
+            velAbsHistory[k] > settlingCriteria.velocityThreshold
+          ) {
+            allInBand = false;
+            break;
+          }
+        }
+        if (allInBand) {
+          settled = true;
+          settlingSteps = i + 1;
+          break;
+        }
+      }
     }
 
     const finalRad = stepRes.snapshot.qpos[ep.jointIndex];
-    const finalError = Math.abs(finalRad - ep.goalRad) / span;
-    const rmsVel = Math.sqrt(velSqSum / ep.horizonSteps);
-    const stabilityScore = clamp(1 - rmsVel * 0.12 - maxOvershoot * 0.8, 0, 1);
+    const finalError = Number.isFinite(finalRad) ? Math.abs(finalRad - ep.goalRad) / span : 1.0;
+    const rmsVel = Math.sqrt(velSqSum / Math.max(1, ep.horizonSteps));
+    const dwellRatioInBand = inBandSteps / Math.max(1, ep.horizonSteps);
+    const oscillationRatio = clamp(signFlips / Math.max(1, ep.horizonSteps * 0.25), 0, 1);
+
+    const legacyStabilityScore = clamp(1 - rmsVel * 0.12 - maxOvershoot * 0.8, 0, 1);
+    const convergenceFactor = clamp(1 - finalError / 0.28, 0, 1);
+    const kinematicSmoothness = clamp(
+      1 - rmsVel * 0.12 - maxOvershoot * 0.8 - oscillationRatio * 0.25,
+      0,
+      1,
+    );
+    const stabilityScore = diverged
+      ? 0
+      : clamp(convergenceFactor * (0.45 * dwellRatioInBand + 0.55 * kinematicSmoothness), 0, 1);
 
     episodes.push({
       seed: ep.seed,
@@ -928,11 +1020,16 @@ export function evaluateS0PolicyOnSpecs(
       startRad: ep.startQpos[ep.jointIndex],
       finalRad,
       finalNormalizedError: finalError,
-      success: finalError <= 0.12,
+      success: !diverged && finalError <= settlingCriteria.errorThreshold,
       overshootNorm: maxOvershoot,
       settlingSteps,
+      settled,
+      firstHitSteps,
+      dwellRatioInBand,
+      diverged,
       meanAbsTorqueNorm: effortSum / ep.horizonSteps,
       stabilityScore,
+      legacyStabilityScore,
     });
   }
 
@@ -940,32 +1037,46 @@ export function evaluateS0PolicyOnSpecs(
   for (let j = 0; j < DOF_COUNT; j++) {
     const sub = episodes.filter((e) => e.jointIndex === j);
     const succ = sub.filter((e) => e.success).length;
+    const settledCnt = sub.filter((e) => e.settled).length;
     perJoint.push({
       jointIndex: j,
       jointId: VIVI_JOINTS[j].id,
       episodes: sub.length,
       successCount: succ,
       successRate: sub.length > 0 ? succ / sub.length : 0,
+      settledRate: sub.length > 0 ? settledCnt / sub.length : 0,
       meanErrorNorm: sub.reduce((a, e) => a + e.finalNormalizedError, 0) / Math.max(1, sub.length),
       meanOvershootNorm: sub.reduce((a, e) => a + e.overshootNorm, 0) / Math.max(1, sub.length),
       meanSettlingSteps: sub.reduce((a, e) => a + e.settlingSteps, 0) / Math.max(1, sub.length),
+      meanFirstHitSteps: sub.reduce((a, e) => a + e.firstHitSteps, 0) / Math.max(1, sub.length),
+      meanDwellRatioInBand: sub.reduce((a, e) => a + e.dwellRatioInBand, 0) / Math.max(1, sub.length),
       meanEffortNorm: sub.reduce((a, e) => a + e.meanAbsTorqueNorm, 0) / Math.max(1, sub.length),
       meanStabilityScore: sub.reduce((a, e) => a + e.stabilityScore, 0) / Math.max(1, sub.length),
+      meanLegacyStabilityScore:
+        sub.reduce((a, e) => a + e.legacyStabilityScore, 0) / Math.max(1, sub.length),
     });
   }
 
   const totalSucc = episodes.filter((e) => e.success).length;
+  const totalSettled = episodes.filter((e) => e.settled).length;
   const minPerJoint = Math.min(...perJoint.map((p) => p.successRate));
 
   return {
     policyName,
+    settlingCriteria,
     totalEpisodes: episodes.length,
     aggregateSuccessRate: totalSucc / Math.max(1, episodes.length),
+    aggregateSettledRate: totalSettled / Math.max(1, episodes.length),
     meanErrorNorm: episodes.reduce((a, e) => a + e.finalNormalizedError, 0) / Math.max(1, episodes.length),
     meanOvershootNorm: episodes.reduce((a, e) => a + e.overshootNorm, 0) / Math.max(1, episodes.length),
     meanSettlingSteps: episodes.reduce((a, e) => a + e.settlingSteps, 0) / Math.max(1, episodes.length),
+    meanFirstHitSteps: episodes.reduce((a, e) => a + e.firstHitSteps, 0) / Math.max(1, episodes.length),
+    meanDwellRatioInBand:
+      episodes.reduce((a, e) => a + e.dwellRatioInBand, 0) / Math.max(1, episodes.length),
     meanEffortNorm: episodes.reduce((a, e) => a + e.meanAbsTorqueNorm, 0) / Math.max(1, episodes.length),
     meanStabilityScore: episodes.reduce((a, e) => a + e.stabilityScore, 0) / Math.max(1, episodes.length),
+    meanLegacyStabilityScore:
+      episodes.reduce((a, e) => a + e.legacyStabilityScore, 0) / Math.max(1, episodes.length),
     minPerJointSuccessRate: minPerJoint,
     perJoint,
     episodes,

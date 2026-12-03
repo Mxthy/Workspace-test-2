@@ -4,6 +4,7 @@ import {DOF_COUNT, VIVI_JOINTS, clamp} from '../sim/viviContract.ts';
 import {
   IntrinsicGoalSelector,
   type JointLearningStat,
+  type SelectorMode,
 } from './intrinsicSelector.ts';
 import {
   RecurrentS0Policy,
@@ -12,13 +13,20 @@ import {
   type S0EpisodeSpec,
 } from './s0GoalBabblingLearner.ts';
 
+export type RealSelectorArmName =
+  | 'uniform_random'
+  | 'competence_weighted'
+  | 'intrinsic_selector';
+
 export interface RealSelectorArmSummary {
-  armName: 'uniform_random' | 'intrinsic_selector';
+  armName: RealSelectorArmName;
   selectionCountsByJoint: number[];
   reasonCounts: Record<string, number>;
   finalSuccessRate: number;
+  finalSettledRate: number;
   minPerJointSuccessRate: number;
   meanErrorNorm: number;
+  meanStabilityScore: number;
   perJointSuccessRates: number[];
   perJointErrorNorm: number[];
   perJointCompetenceDeltaPp: number[];
@@ -26,14 +34,32 @@ export interface RealSelectorArmSummary {
   selectorFinalStats?: JointLearningStat[];
 }
 
+export interface SelectorSplitManifest {
+  calibrationSeedBase: number;
+  calibrationEpisodesCount: number;
+  trainSeedStart: number;
+  trainSeedEndExclusive: number;
+  evalSeedBase: number;
+  evalEpisodesCount: number;
+  disjointVerified: boolean;
+}
+
 export interface RealSelectorAblationReport {
-  methodology: 'real_coupled_rapier_ppo_ablation';
+  methodology: 'real_coupled_rapier_ppo_3arm_abc_split';
   seed: number;
   rounds: number;
   episodesPerRound: number;
   totalTrainingEpisodesPerArm: number;
   horizonSteps: number;
   evalEpisodesCount: number;
+  splitManifest: SelectorSplitManifest;
+  calibrationEval: {
+    aggregateSuccessRate: number;
+    minPerJointSuccessRate: number;
+    meanErrorNorm: number;
+    perJointSuccessRates: number[];
+    perJointErrorNorm: number[];
+  };
   initialEval: {
     aggregateSuccessRate: number;
     minPerJointSuccessRate: number;
@@ -42,14 +68,46 @@ export interface RealSelectorAblationReport {
     perJointErrorNorm: number[];
   };
   uniformArm: RealSelectorArmSummary;
+  competenceWeightedArm: RealSelectorArmSummary;
   intrinsicArm: RealSelectorArmSummary;
   intrinsicVsUniformSuccessGainPp: number;
+  intrinsicVsCompetenceSuccessGainPp: number;
   intrinsicVsUniformMinJointGainPp: number;
   intrinsicVsUniformMaeDelta: number;
   uniformWeakJointShare: number;
+  competenceWeightedWeakJointShare: number;
   intrinsicWeakJointShare: number;
   weakJointFocusGainPct: number;
   weakJointIds: string[];
+}
+
+export interface ArmMultiSeedStats {
+  armName: RealSelectorArmName;
+  meanSuccessRate: number;
+  stdSuccessRate: number;
+  ci95SuccessRate: number;
+  meanSettledRate: number;
+  meanErrorNorm: number;
+  stdErrorNorm: number;
+  ci95ErrorNorm: number;
+  meanMinPerJointSuccessRate: number;
+  meanWeakJointShare: number;
+}
+
+export interface MultiSeedSelectorAblationReport {
+  methodology: 'multi_seed_coupled_rapier_3arm_abc_split';
+  seeds: number[];
+  rounds: number;
+  episodesPerRound: number;
+  arms: {
+    uniform: ArmMultiSeedStats;
+    competenceWeighted: ArmMultiSeedStats;
+    intrinsic: ArmMultiSeedStats;
+  };
+  intrinsicVsUniformGainPpMean: number;
+  intrinsicVsUniformGainPpCi95: number;
+  intrinsicVsCompetenceGainPpMean: number;
+  reports: RealSelectorAblationReport[];
 }
 
 function buildSingleEpisodeSpecForJoint(
@@ -94,14 +152,18 @@ function buildSingleEpisodeSpecForJoint(
   };
 }
 
+function rangesDisjoint(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aEnd <= bStart || bEnd <= aStart;
+}
+
 /**
- * Controlled real-physics ablation comparing:
- * Arm A: Uniform random goal joint selection
- * Arm B: IntrinsicGoalSelector (competence gap + empirical learning progress + uncertainty)
- *
- * Both arms start from the EXACT same initial RecurrentS0Policy weights, train on the
- * exact same RapierUpperBodyEnv with the exact same episode budget and PPO-Clip updates,
- * and are evaluated on the identical unseen evaluation episode set.
+ * Controlled real-physics 3-arm ablation with strict A / B / C split separation:
+ * - Split A (Calibration): seeds Initial Selector priors cleanly, NEVER reused in training or final eval.
+ * - Split B (Online Training): identical episode budget & initial policy weights across 3 arms:
+ *     1. Uniform Random baseline
+ *     2. Competence-Weighted Only (ablation removing learning progress & uncertainty terms)
+ *     3. Full IntrinsicGoalSelector (competence gap + LP + uncertainty - effort)
+ * - Split C (Evaluation): independent unseen episode set used strictly once per arm after training.
  */
 export function evaluateRealPhysicsSelectorAblation(
   env: IPhysicsEnvironment,
@@ -112,6 +174,8 @@ export function evaluateRealPhysicsSelectorAblation(
     episodesPerRound?: number;
     horizonSteps?: number;
     learningRate?: number;
+    calibrationSeedBase?: number;
+    calibrationEpisodesPerJoint?: number;
     evalSeedBase?: number;
     evalEpisodesPerJoint?: number;
   },
@@ -122,39 +186,73 @@ export function evaluateRealPhysicsSelectorAblation(
   const episodesPerRound = options?.episodesPerRound ?? 12;
   const horizonSteps = options?.horizonSteps ?? 42;
   const lr = options?.learningRate ?? 0.034;
-  const evalSeedBase = options?.evalSeedBase ?? 910000;
+  const calibrationSeedBase = options?.calibrationSeedBase ?? 810000;
+  const calibrationEpisodesPerJoint = options?.calibrationEpisodesPerJoint ?? 3;
+  const evalSeedBase = options?.evalSeedBase ?? 930000;
   const evalEpisodesPerJoint = options?.evalEpisodesPerJoint ?? 3;
 
+  const calSpecs = sampleS0EpisodeSpecs(
+    calibrationSeedBase,
+    calibrationEpisodesPerJoint,
+    horizonSteps,
+  );
   const evalSpecs = sampleS0EpisodeSpecs(evalSeedBase, evalEpisodesPerJoint, horizonSteps);
+
+  const calMaxSeed = Math.max(...calSpecs.map((s) => s.seed)) + 1;
+  const evalMaxSeed = Math.max(...evalSpecs.map((s) => s.seed)) + 1;
+  const trainStart = seed;
+  const trainEnd = seed + rounds * 200 + episodesPerRound;
+  const disjointVerified =
+    rangesDisjoint(calibrationSeedBase, calMaxSeed, evalSeedBase, evalMaxSeed) &&
+    rangesDisjoint(calibrationSeedBase, calMaxSeed, trainStart, trainEnd) &&
+    rangesDisjoint(trainStart, trainEnd, evalSeedBase, evalMaxSeed);
+
+  if (!disjointVerified) {
+    throw new Error(
+      `Selector A/B/C split overlap detected: cal=[${calibrationSeedBase},${calMaxSeed}), train=[${trainStart},${trainEnd}), eval=[${evalSeedBase},${evalMaxSeed})`,
+    );
+  }
+
   const basePolicy = new RecurrentS0Policy(policyInitSeed);
   const baseWeights = basePolicy.toJSON();
 
-  // Measure initial competence identically for both arms
-  const initEval = evaluateS0PolicyOnSpecs(env, 'Ablation-Init', evalSpecs, {
+  // Split A (Calibration): seed competence / error priors without touching Split C
+  const calibrationEval = evaluateS0PolicyOnSpecs(env, 'Ablation-Calibration-A', calSpecs, {
+    kind: 'recurrent_s0',
+    policy: RecurrentS0Policy.fromJSON(baseWeights),
+  });
+  const calPerJointSucc = calibrationEval.perJoint.map((p) => p.successRate);
+  const calPerJointErr = calibrationEval.perJoint.map((p) => p.meanErrorNorm);
+
+  // Split C baseline: measured strictly before training for before/after delta on Split C
+  const initEval = evaluateS0PolicyOnSpecs(env, 'Ablation-Init-C', evalSpecs, {
     kind: 'recurrent_s0',
     policy: RecurrentS0Policy.fromJSON(baseWeights),
   });
   const initPerJointSucc = initEval.perJoint.map((p) => p.successRate);
   const initPerJointErr = initEval.perJoint.map((p) => p.meanErrorNorm);
 
-  // Identify initially weaker half of joints purely for focus telemetry reporting
-  const rankedByInitWeakness = [...initEval.perJoint]
+  // Identify initially weaker joints from Split A calibration (no Split C peeking!)
+  const rankedByCalWeakness = [...calibrationEval.perJoint]
     .sort((a, b) =>
       a.successRate !== b.successRate
         ? a.successRate - b.successRate
         : b.meanErrorNorm - a.meanErrorNorm,
     )
     .slice(0, 4);
-  const weakJointSet = new Set(rankedByInitWeakness.map((p) => p.jointIndex));
-  const weakJointIds = rankedByInitWeakness.map((p) => p.jointId);
+  const weakJointSet = new Set(rankedByCalWeakness.map((p) => p.jointIndex));
+  const weakJointIds = rankedByCalWeakness.map((p) => p.jointId);
 
-  const runArm = (intrinsic: boolean): {arm: RealSelectorArmSummary; weakShare: number} => {
+  const runArm = (
+    armName: RealSelectorArmName,
+    mode: SelectorMode,
+  ): {arm: RealSelectorArmSummary; weakShare: number} => {
     const policy = RecurrentS0Policy.fromJSON(baseWeights);
     const goalRng = new SeededRng(seed);
     const ppoRng = new SeededRng(seed + 77);
     const selector = new IntrinsicGoalSelector();
-    if (intrinsic) {
-      selector.seedInitialCompetence(initPerJointSucc, initPerJointErr);
+    if (mode !== 'uniform') {
+      selector.seedInitialCompetence(calPerJointSucc, calPerJointErr, 'calibration_split');
     }
 
     const selectionCounts = new Array<number>(DOF_COUNT).fill(0);
@@ -166,20 +264,15 @@ export function evaluateRealPhysicsSelectorAblation(
       const batchSpecs: S0EpisodeSpec[] = [];
       for (let k = 0; k < episodesPerRound; k++) {
         const epSeed = seed + r * 200 + k;
-        let jointIdx: number;
-        let goalRad: number | undefined;
-        if (intrinsic) {
-          const choice = selector.selectNextExperiment(goalRng, homeQ);
-          jointIdx = choice.jointIndex;
-          goalRad = choice.goalRad;
-          reasonCounts[choice.reason] = (reasonCounts[choice.reason] ?? 0) + 1;
-        } else {
-          jointIdx = Math.floor(goalRng.next() * DOF_COUNT) % DOF_COUNT;
-          reasonCounts.uniform_random = (reasonCounts.uniform_random ?? 0) + 1;
-        }
+        const choice = selector.selectNextExperiment(goalRng, homeQ, mode);
+        const jointIdx = choice.jointIndex;
+        const goalRad = mode === 'uniform' ? undefined : choice.goalRad;
+        reasonCounts[choice.reason] = (reasonCounts[choice.reason] ?? 0) + 1;
         selectionCounts[jointIdx]++;
         if (weakJointSet.has(jointIdx)) weakSelections++;
-        batchSpecs.push(buildSingleEpisodeSpecForJoint(jointIdx, epSeed, horizonSteps, goalRng, goalRad));
+        batchSpecs.push(
+          buildSingleEpisodeSpecForJoint(jointIdx, epSeed, horizonSteps, goalRng, goalRad),
+        );
       }
 
       const entropyCoef = 0.008 * Math.max(0.15, 1 - r / rounds);
@@ -192,7 +285,7 @@ export function evaluateRealPhysicsSelectorAblation(
         entropyCoef,
       );
 
-      if (intrinsic) {
+      if (mode !== 'uniform') {
         for (const outcome of updateRes.perEpisodeOutcome) {
           selector.observeOutcome(
             outcome.jointIndex,
@@ -204,12 +297,10 @@ export function evaluateRealPhysicsSelectorAblation(
       }
     }
 
-    const finalEval = evaluateS0PolicyOnSpecs(
-      env,
-      intrinsic ? 'Ablation-Intrinsic' : 'Ablation-Uniform',
-      evalSpecs,
-      {kind: 'recurrent_s0', policy},
-    );
+    const finalEval = evaluateS0PolicyOnSpecs(env, `Ablation-${armName}`, evalSpecs, {
+      kind: 'recurrent_s0',
+      policy,
+    });
     const finalPerJointSucc = finalEval.perJoint.map((p) => p.successRate);
     const finalPerJointErr = finalEval.perJoint.map((p) => p.meanErrorNorm);
     const perJointDeltaPp = finalPerJointSucc.map((s, idx) => (s - initPerJointSucc[idx]) * 100);
@@ -219,32 +310,51 @@ export function evaluateRealPhysicsSelectorAblation(
     return {
       weakShare: weakSelections / Math.max(1, rounds * episodesPerRound),
       arm: {
-        armName: intrinsic ? 'intrinsic_selector' : 'uniform_random',
+        armName,
         selectionCountsByJoint: selectionCounts,
         reasonCounts,
         finalSuccessRate: finalEval.aggregateSuccessRate,
+        finalSettledRate: finalEval.aggregateSettledRate,
         minPerJointSuccessRate: finalEval.minPerJointSuccessRate,
         meanErrorNorm: finalEval.meanErrorNorm,
+        meanStabilityScore: finalEval.meanStabilityScore,
         perJointSuccessRates: finalPerJointSucc,
         perJointErrorNorm: finalPerJointErr,
         perJointCompetenceDeltaPp: perJointDeltaPp,
         meanCompetenceDeltaPp: meanDeltaPp,
-        selectorFinalStats: intrinsic ? selector.getStats() : undefined,
+        selectorFinalStats: mode !== 'uniform' ? selector.getStats() : undefined,
       },
     };
   };
 
-  const uniformRes = runArm(false);
-  const intrinsicRes = runArm(true);
+  const uniformRes = runArm('uniform_random', 'uniform');
+  const compRes = runArm('competence_weighted', 'competence_only');
+  const intrinsicRes = runArm('intrinsic_selector', 'intrinsic');
 
   return {
-    methodology: 'real_coupled_rapier_ppo_ablation',
+    methodology: 'real_coupled_rapier_ppo_3arm_abc_split',
     seed,
     rounds,
     episodesPerRound,
     totalTrainingEpisodesPerArm: rounds * episodesPerRound,
     horizonSteps,
     evalEpisodesCount: evalSpecs.length,
+    splitManifest: {
+      calibrationSeedBase,
+      calibrationEpisodesCount: calSpecs.length,
+      trainSeedStart: trainStart,
+      trainSeedEndExclusive: trainEnd,
+      evalSeedBase,
+      evalEpisodesCount: evalSpecs.length,
+      disjointVerified,
+    },
+    calibrationEval: {
+      aggregateSuccessRate: calibrationEval.aggregateSuccessRate,
+      minPerJointSuccessRate: calibrationEval.minPerJointSuccessRate,
+      meanErrorNorm: calibrationEval.meanErrorNorm,
+      perJointSuccessRates: calPerJointSucc,
+      perJointErrorNorm: calPerJointErr,
+    },
     initialEval: {
       aggregateSuccessRate: initEval.aggregateSuccessRate,
       minPerJointSuccessRate: initEval.minPerJointSuccessRate,
@@ -253,19 +363,122 @@ export function evaluateRealPhysicsSelectorAblation(
       perJointErrorNorm: initPerJointErr,
     },
     uniformArm: uniformRes.arm,
+    competenceWeightedArm: compRes.arm,
     intrinsicArm: intrinsicRes.arm,
     intrinsicVsUniformSuccessGainPp:
       (intrinsicRes.arm.finalSuccessRate - uniformRes.arm.finalSuccessRate) * 100,
+    intrinsicVsCompetenceSuccessGainPp:
+      (intrinsicRes.arm.finalSuccessRate - compRes.arm.finalSuccessRate) * 100,
     intrinsicVsUniformMinJointGainPp:
       (intrinsicRes.arm.minPerJointSuccessRate - uniformRes.arm.minPerJointSuccessRate) * 100,
     intrinsicVsUniformMaeDelta:
       intrinsicRes.arm.meanErrorNorm - uniformRes.arm.meanErrorNorm,
     uniformWeakJointShare: uniformRes.weakShare,
+    competenceWeightedWeakJointShare: compRes.weakShare,
     intrinsicWeakJointShare: intrinsicRes.weakShare,
     weakJointFocusGainPct:
       ((intrinsicRes.weakShare - uniformRes.weakShare) /
         Math.max(1e-6, uniformRes.weakShare)) *
       100,
     weakJointIds,
+  };
+}
+
+function meanStdCi(values: readonly number[]): {mean: number; std: number; ci95: number} {
+  const n = Math.max(1, values.length);
+  const mean = values.reduce((a, b) => a + b, 0) / n;
+  const variance =
+    n > 1 ? values.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / (n - 1) : 0;
+  const std = Math.sqrt(variance);
+  const ci95 = n > 1 ? 1.96 * (std / Math.sqrt(n)) : 0;
+  return {mean, std, ci95};
+}
+
+function summarizeArmMultiSeed(
+  armName: RealSelectorArmName,
+  arms: readonly RealSelectorArmSummary[],
+  weakShares: readonly number[],
+): ArmMultiSeedStats {
+  const succ = meanStdCi(arms.map((a) => a.finalSuccessRate));
+  const settled = meanStdCi(arms.map((a) => a.finalSettledRate));
+  const err = meanStdCi(arms.map((a) => a.meanErrorNorm));
+  const minJ = meanStdCi(arms.map((a) => a.minPerJointSuccessRate));
+  const weak = meanStdCi(weakShares);
+  return {
+    armName,
+    meanSuccessRate: succ.mean,
+    stdSuccessRate: succ.std,
+    ci95SuccessRate: succ.ci95,
+    meanSettledRate: settled.mean,
+    meanErrorNorm: err.mean,
+    stdErrorNorm: err.std,
+    ci95ErrorNorm: err.ci95,
+    meanMinPerJointSuccessRate: minJ.mean,
+    meanWeakJointShare: weak.mean,
+  };
+}
+
+export function evaluateMultiSeedSelectorAblation(
+  env: IPhysicsEnvironment,
+  options?: {
+    seeds?: readonly number[];
+    rounds?: number;
+    episodesPerRound?: number;
+    horizonSteps?: number;
+    learningRate?: number;
+    calibrationSeedBase?: number;
+    calibrationEpisodesPerJoint?: number;
+    evalSeedBase?: number;
+    evalEpisodesPerJoint?: number;
+  },
+): MultiSeedSelectorAblationReport {
+  const seeds = [...(options?.seeds ?? [6060, 7070, 8080])];
+  const rounds = options?.rounds ?? 20;
+  const episodesPerRound = options?.episodesPerRound ?? 12;
+
+  const reports = seeds.map((s, idx) =>
+    evaluateRealPhysicsSelectorAblation(env, {
+      seed: s,
+      policyInitSeed: 1337 + idx * 101,
+      rounds,
+      episodesPerRound,
+      horizonSteps: options?.horizonSteps ?? 42,
+      learningRate: options?.learningRate ?? 0.034,
+      calibrationSeedBase: (options?.calibrationSeedBase ?? 810000) + idx * 1000,
+      calibrationEpisodesPerJoint: options?.calibrationEpisodesPerJoint ?? 3,
+      evalSeedBase: (options?.evalSeedBase ?? 930000) + idx * 1000,
+      evalEpisodesPerJoint: options?.evalEpisodesPerJoint ?? 3,
+    }),
+  );
+
+  const uniform = summarizeArmMultiSeed(
+    'uniform_random',
+    reports.map((r) => r.uniformArm),
+    reports.map((r) => r.uniformWeakJointShare),
+  );
+  const competenceWeighted = summarizeArmMultiSeed(
+    'competence_weighted',
+    reports.map((r) => r.competenceWeightedArm),
+    reports.map((r) => r.competenceWeightedWeakJointShare),
+  );
+  const intrinsic = summarizeArmMultiSeed(
+    'intrinsic_selector',
+    reports.map((r) => r.intrinsicArm),
+    reports.map((r) => r.intrinsicWeakJointShare),
+  );
+
+  const gainUniform = meanStdCi(reports.map((r) => r.intrinsicVsUniformSuccessGainPp));
+  const gainComp = meanStdCi(reports.map((r) => r.intrinsicVsCompetenceSuccessGainPp));
+
+  return {
+    methodology: 'multi_seed_coupled_rapier_3arm_abc_split',
+    seeds,
+    rounds,
+    episodesPerRound,
+    arms: {uniform, competenceWeighted, intrinsic},
+    intrinsicVsUniformGainPpMean: gainUniform.mean,
+    intrinsicVsUniformGainPpCi95: gainUniform.ci95,
+    intrinsicVsCompetenceGainPpMean: gainComp.mean,
+    reports,
   };
 }

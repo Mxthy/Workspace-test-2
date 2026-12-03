@@ -8,6 +8,9 @@ import {
   type CounterfactualInterventionTrial,
 } from '../experiments/runBundle';
 import type {JointLearningStat} from '../learning/intrinsicSelector';
+import type {PredictiveLoopTraceEntry} from '../learning/predictiveDiagnostics';
+import type {S1CurriculumGateStatus} from '../learning/s1CoordinatedLearner';
+import type {DomainRandomizationConfig} from '../physics/environmentInterface';
 import {CausalWorldModel, type CausalDiagnostics} from '../sim/causalWorldModel';
 import type {PolicySensorPacket} from '../sim/sensorPipeline';
 import {
@@ -39,6 +42,9 @@ export interface TestbedTelemetryView {
   showColliders: boolean;
   isOodDomain: boolean;
   domainLabel: string;
+  domainConfig: DomainRandomizationConfig | null;
+  worldModelOodValidated: boolean;
+  experimentalOodMpc: boolean;
   bundleLoaded: boolean;
   bundleStatusText: string;
   bundleSummary: {
@@ -47,6 +53,9 @@ export interface TestbedTelemetryView {
     minPerJointSuccessRate: number;
     worldModelGainPct: number;
     counterfactualCosine: number;
+    s1HoldoutSuccessRate: number | null;
+    s1GateStatus: string | null;
+    hasS1Policy: boolean;
   } | null;
   avatarName: string;
   vrmCalibration: VrmCalibrationReport;
@@ -55,11 +64,16 @@ export interface TestbedTelemetryView {
   delayedSensor: PolicySensorPacket | null;
   actionRecord: ActionPipelineRecord | null;
   worldModelPred: WorkerTelemetryFrame['worldModelPred'] | null;
+  predictiveTrace: PredictiveLoopTraceEntry | null;
+  predictiveTraceHistory: PredictiveLoopTraceEntry[];
   intrinsicInfo: WorkerTelemetryFrame['intrinsicInfo'];
+  s1Info: WorkerTelemetryFrame['s1Info'];
   selectorJointStats: JointLearningStat[];
+  calibrationPerJointSuccessRates: number[] | null;
   perJointBundleSuccessRates: number[] | null;
   mpcInfo: WorkerTelemetryFrame['mpcInfo'];
   curriculumGate: WorkerTelemetryFrame['curriculumGate'];
+  s1CurriculumGate: S1CurriculumGateStatus | null;
   counterfactualTrial: CounterfactualInterventionTrial | null;
   diagnostics: CausalDiagnostics | null;
 }
@@ -105,10 +119,12 @@ export class ViviSpatialTestbed extends xb.Script {
   private audioToggleSide = 1;
 
   private loadedBundle: BrowserRuntimeBundle | null = null;
-  private bundleStatusText = 'Loading S0/WM RunBundle...';
+  private bundleStatusText = 'Loading S0/S1/WM RunBundle...';
 
   private latestFrame: WorkerTelemetryFrame | null = null;
   private latestDiag: CausalDiagnostics | null = null;
+  private predictiveTraceHistory: PredictiveLoopTraceEntry[] = [];
+  private experimentalOodMpc = false;
 
   private leftCard!: xb.UICard;
   private rightCard!: xb.UICard;
@@ -271,6 +287,12 @@ export class ViviSpatialTestbed extends xb.Script {
         style: {...secondaryBtnStyle},
         onClick: () => this.setMode('learned_s0'),
       }),
+      learned_s1: new xb.UIButton({
+        label: 'Learned S1',
+        icon: 'hub',
+        style: {...secondaryBtnStyle},
+        onClick: () => this.setMode('learned_s1'),
+      }),
       mpc_wm: new xb.UIButton({
         label: 'WM-MPC',
         icon: 'model_training',
@@ -328,7 +350,7 @@ export class ViviSpatialTestbed extends xb.Script {
     });
 
     this.leftCard = new xb.UICard({
-      size: {width: 0.7, height: 'auto'},
+      size: {width: 0.72, height: 'auto'},
       manipulation: true,
       edge: true,
       style: {flexDirection: 'column', gap: 10, padding: 20},
@@ -338,12 +360,17 @@ export class ViviSpatialTestbed extends xb.Script {
           style: {fontSize: 24, lineHeight: 1.25, fontWeight: 'bold', textAlign: 'center', color: '#f8fafc'},
         }),
         new xb.UIText({
-          text: '12-DoF Coupled Rapier + S0 Policy + GRU WM',
+          text: '12-DoF Coupled Rapier + S0/S1 Policy + GRU WM',
           style: {fontSize: 15, lineHeight: 1.3, color: '#cbd5e1', textAlign: 'center'},
         }),
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 8},
-          children: [this.modeButtons.babbling, this.modeButtons.learned_s0, this.modeButtons.mpc_wm],
+          children: [
+            this.modeButtons.babbling,
+            this.modeButtons.learned_s0,
+            this.modeButtons.learned_s1,
+            this.modeButtons.mpc_wm,
+          ],
         }),
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 8},
@@ -516,6 +543,12 @@ export class ViviSpatialTestbed extends xb.Script {
     for (const frame of frames) {
       this.latestFrame = frame;
       this.latestDiag = this.worldModel.step(frame.snapshot, this.mode, 0.02);
+      if (frame.predictiveTrace && frame.snapshot.stepCount % 5 === 0) {
+        this.predictiveTraceHistory.push(frame.predictiveTrace);
+        if (this.predictiveTraceHistory.length > 24) {
+          this.predictiveTraceHistory.shift();
+        }
+      }
     }
 
     const snap = this.latestFrame?.snapshot ?? null;
@@ -609,10 +642,11 @@ export class ViviSpatialTestbed extends xb.Script {
 
   private syncModeButtonStyles(): void {
     const bundleReady = Boolean(this.loadedBundle);
+    const hasS1 = Boolean(this.loadedBundle?.s1Policy);
     (Object.keys(this.modeButtons) as PolicyMode[]).forEach((m) => {
       const btn = this.modeButtons[m];
-      const requiresBundle = m === 'learned_s0' || m === 'mpc_wm';
-      const locked = requiresBundle && !bundleReady;
+      const requiresBundle = m === 'learned_s0' || m === 'mpc_wm' || m === 'learned_s1';
+      const locked = (requiresBundle && !bundleReady) || (m === 'learned_s1' && !hasS1);
       btn.disabled = locked;
       const active = m === this.mode && !locked;
       btn.style.backgroundColor = locked
@@ -637,6 +671,9 @@ export class ViviSpatialTestbed extends xb.Script {
       showColliders: this.showColliders,
       isOodDomain: this.isOodDomain,
       domainLabel: this.latestFrame?.domainLabel ?? (this.isOodDomain ? 'ood_heavy_weak_delayed' : 'nominal_id'),
+      domainConfig: this.latestFrame?.domainConfig ?? null,
+      worldModelOodValidated: this.latestFrame?.worldModelOodValidated ?? false,
+      experimentalOodMpc: this.experimentalOodMpc,
       bundleLoaded: Boolean(this.loadedBundle),
       bundleStatusText: this.bundleStatusText,
       bundleSummary: this.loadedBundle
@@ -646,6 +683,9 @@ export class ViviSpatialTestbed extends xb.Script {
             minPerJointSuccessRate: this.loadedBundle.minPerJointSuccessRate,
             worldModelGainPct: this.loadedBundle.worldModelGainVsPersistencePct,
             counterfactualCosine: this.loadedBundle.counterfactualCosine,
+            s1HoldoutSuccessRate: this.loadedBundle.s1HoldoutSuccessRate ?? null,
+            s1GateStatus: this.loadedBundle.s1CurriculumGate?.status ?? null,
+            hasS1Policy: Boolean(this.loadedBundle.s1Policy),
           }
         : null,
       avatarName: this.avatarName,
@@ -655,18 +695,27 @@ export class ViviSpatialTestbed extends xb.Script {
       delayedSensor: this.latestFrame?.delayedSensor ?? null,
       actionRecord: this.latestFrame?.actionRecord ?? null,
       worldModelPred: this.latestFrame?.worldModelPred ?? null,
+      predictiveTrace: this.latestFrame?.predictiveTrace ?? null,
+      predictiveTraceHistory: [...this.predictiveTraceHistory],
       intrinsicInfo: this.latestFrame?.intrinsicInfo ?? null,
+      s1Info: this.latestFrame?.s1Info ?? null,
       selectorJointStats: this.latestFrame?.selectorJointStats ?? [],
+      calibrationPerJointSuccessRates: this.loadedBundle?.calibrationPerJointSuccessRates ?? null,
       perJointBundleSuccessRates: this.loadedBundle?.perJointSuccessRates ?? null,
       mpcInfo: this.latestFrame?.mpcInfo ?? null,
       curriculumGate: this.latestFrame?.curriculumGate ?? this.loadedBundle?.curriculumGate ?? null,
+      s1CurriculumGate:
+        this.latestFrame?.s1CurriculumGate ?? this.loadedBundle?.s1CurriculumGate ?? null,
       counterfactualTrial: this.physicsBridge.getLatestCounterfactualTrial(),
       diagnostics: this.latestDiag,
     });
   }
 
   setMode(mode: PolicyMode): void {
-    if ((mode === 'learned_s0' || mode === 'mpc_wm') && !this.loadedBundle) {
+    if ((mode === 'learned_s0' || mode === 'mpc_wm' || mode === 'learned_s1') && !this.loadedBundle) {
+      return;
+    }
+    if (mode === 'learned_s1' && !this.loadedBundle?.s1Policy) {
       return;
     }
     this.mode = mode;
@@ -680,6 +729,32 @@ export class ViviSpatialTestbed extends xb.Script {
     this.physicsBridge.setDomainMode(ood);
     this.syncModeButtonStyles();
     this.emitTelemetry();
+  }
+
+  setCustomDomainConfig(config: Partial<DomainRandomizationConfig>, isOod: boolean): void {
+    this.isOodDomain = isOod;
+    this.physicsBridge.setCustomDomainConfig(config, isOod);
+    this.syncModeButtonStyles();
+    this.emitTelemetry();
+  }
+
+  setExperimentalOodMpc(enabled: boolean): void {
+    this.experimentalOodMpc = enabled;
+    this.physicsBridge.setExperimentalOodMpc(enabled);
+    this.emitTelemetry();
+  }
+
+  loadCustomRuntimeBundle(bundle: BrowserRuntimeBundle): void {
+    this.loadedBundle = bundle;
+    this.bundleStatusText = `Bundle ${bundle.runId.slice(0, 22)} (S0 ${(bundle.holdoutSuccessRate * 100).toFixed(0)}%)`;
+    this.physicsBridge.loadBundle(bundle);
+    this.syncModeButtonStyles();
+    this.emitTelemetry();
+  }
+
+  setSpatialCardsVisible(visible: boolean): void {
+    this.leftCard.visible = visible;
+    this.rightCard.visible = visible;
   }
 
   setGainScale(scale: number): void {

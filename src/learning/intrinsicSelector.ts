@@ -13,12 +13,24 @@ export interface JointLearningStat {
   priorityScore: number;
 }
 
+export type SelectorMode = 'intrinsic' | 'competence_only' | 'uniform';
+
 export interface IntrinsicExperimentChoice {
   jointIndex: number;
   jointId: string;
   goalRad: number;
-  reason: 'competence_gap' | 'learning_progress' | 'uncertainty' | 'exploration_floor';
+  reason:
+    | 'competence_gap'
+    | 'learning_progress'
+    | 'uncertainty'
+    | 'exploration_floor'
+    | 'competence_weighted_only'
+    | 'uniform_random';
   priorityScore: number;
+  competenceGap: number;
+  learningProgress: number;
+  normalizedUncertainty: number;
+  effortPenalty: number;
 }
 
 export interface SelectorAblationResult {
@@ -40,6 +52,7 @@ export interface SelectorAblationResult {
  */
 export class IntrinsicGoalSelector {
   private readonly stats: JointLearningStat[];
+  private seedingSource: 'default_uniform_prior' | 'calibration_split' = 'default_uniform_prior';
 
   constructor() {
     this.stats = VIVI_JOINTS.map((j, idx) => ({
@@ -55,7 +68,16 @@ export class IntrinsicGoalSelector {
     }));
   }
 
-  seedInitialCompetence(perJointSuccess: readonly number[], perJointUncertainty?: readonly number[]): void {
+  getSeedingSource(): 'default_uniform_prior' | 'calibration_split' {
+    return this.seedingSource;
+  }
+
+  seedInitialCompetence(
+    perJointSuccess: readonly number[],
+    perJointUncertainty?: readonly number[],
+    source: 'default_uniform_prior' | 'calibration_split' = 'calibration_split',
+  ): void {
+    this.seedingSource = source;
     for (let j = 0; j < DOF_COUNT; j++) {
       const c = clamp(perJointSuccess[j] ?? 0.25, 0, 1);
       this.stats[j].competenceFastEma = c;
@@ -80,14 +102,30 @@ export class IntrinsicGoalSelector {
   selectNextExperiment(
     rng: SeededRng,
     currentQpos: readonly number[],
+    mode: SelectorMode = 'intrinsic',
   ): IntrinsicExperimentChoice {
-    // Softmax/proportional sampling over priority scores with 12% exploration floor
     let selectedJoint = 0;
     let reason: IntrinsicExperimentChoice['reason'] = 'competence_gap';
 
-    if (rng.next() < 0.12) {
+    if (mode === 'uniform') {
+      selectedJoint = Math.floor(rng.next() * DOF_COUNT) % DOF_COUNT;
+      reason = 'uniform_random';
+    } else if (rng.next() < 0.12) {
       selectedJoint = Math.floor(rng.next() * DOF_COUNT) % DOF_COUNT;
       reason = 'exploration_floor';
+    } else if (mode === 'competence_only') {
+      const weights = this.stats.map((s) => Math.max(0.05, 1.0 - s.competenceFastEma));
+      let totalWeight = 0;
+      for (const w of weights) totalWeight += w;
+      let pick = rng.uniform(0, totalWeight);
+      for (let j = 0; j < DOF_COUNT; j++) {
+        pick -= weights[j];
+        if (pick <= 0) {
+          selectedJoint = j;
+          break;
+        }
+      }
+      reason = 'competence_weighted_only';
     } else {
       let totalWeight = 0;
       for (const s of this.stats) totalWeight += s.priorityScore;
@@ -116,12 +154,17 @@ export class IntrinsicGoalSelector {
       spec.maxRad - 0.05 * span,
     );
 
+    const chosenStat = this.stats[selectedJoint];
     return {
       jointIndex: selectedJoint,
       jointId: spec.id,
       goalRad,
       reason,
-      priorityScore: this.stats[selectedJoint].priorityScore,
+      priorityScore: chosenStat.priorityScore,
+      competenceGap: 1.0 - chosenStat.competenceFastEma,
+      learningProgress: chosenStat.learningProgress,
+      normalizedUncertainty: clamp(chosenStat.modelUncertainty * 6.0, 0, 1),
+      effortPenalty: 0.08 * chosenStat.meanEffortCost,
     };
   }
 

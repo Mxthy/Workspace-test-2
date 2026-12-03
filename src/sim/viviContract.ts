@@ -1,4 +1,11 @@
-export type PolicyMode = 'babbling' | 'reach' | 'home' | 'rest' | 'learned_s0' | 'mpc_wm';
+export type PolicyMode =
+  | 'babbling'
+  | 'reach'
+  | 'home'
+  | 'rest'
+  | 'learned_s0'
+  | 'learned_s1'
+  | 'mpc_wm';
 
 export type TouchZoneId =
   | 'head'

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
 
-import {TestbedOverlay} from './ui/TestbedOverlay';
+import {WorkbenchApp} from './ui/WorkbenchApp';
 import {detectSoftwareWebGL, startSoftwarePacedLoop} from './utils/softwareGl';
 import {ViviSpatialTestbed} from './xr/ViviSpatialTestbed';
 
@@ -24,11 +24,11 @@ async function bootstrap(): Promise<void> {
     options.xrButton.showEnterSimulatorButton = true;
   }
 
-  let overlay: TestbedOverlay | null = null;
+  let workbench: WorkbenchApp | null = null;
   const testbed = new ViviSpatialTestbed(isSoftwareGl, (view) => {
-    overlay?.update(view);
+    workbench?.update(view);
   });
-  overlay = new TestbedOverlay(testbed);
+  workbench = new WorkbenchApp(testbed);
 
   xb.add(testbed);
   await xb.init(options);
@@ -54,7 +54,7 @@ async function bootstrap(): Promise<void> {
       'beforeunload',
       () => {
         loop.stop();
-        overlay?.dispose();
+        workbench?.dispose();
       },
       {once: true},
     );
